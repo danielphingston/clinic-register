@@ -237,22 +237,30 @@ export interface MoveRow extends StockMove {
 // Oldest first, each with the running balance after it.
 export async function movesFor(stockItemId: string): Promise<MoveRow[]> {
   const moves = (await db.stockMoves.where('stockItemId').equals(stockItemId).filter((m) => m.deleted === 0).toArray()).sort(byMoveDate)
+  const refIds = [...new Set(moves.map((m) => m.refId).filter((id): id is string => !!id))]
+  const rxList = refIds.length ? await db.prescriptionItems.bulkGet(refIds) : []
+  const rxById = new Map(rxList.flatMap((r) => (r ? [[r.id, r] as const] : [])))
+  const billRefIds = refIds.filter((id) => !rxById.has(id))
+  const billList = billRefIds.length ? await db.bills.bulkGet(billRefIds) : []
+  const billById = new Map(billList.flatMap((b) => (b ? [[b.id, b] as const] : [])))
+  const patientIds = [...new Set([...rxById.values()].map((r) => r.patientId).concat([...billById.values()].map((b) => b.patientId)))]
+  const patients = patientIds.length ? await db.patients.bulkGet(patientIds) : []
+  const patientNameById = new Map(patients.flatMap((p) => (p ? [[p.id, p.name] as const] : [])))
+
   let balance = 0
-  const out: MoveRow[] = []
-  for (const m of moves) {
+  return moves.map((m) => {
     balance = roundQty(balance + m.delta)
     const row: MoveRow = { ...m, balance }
     if (m.refId) {
-      const rx = await db.prescriptionItems.get(m.refId)
-      if (rx) row.visit = { patientId: rx.patientId, visitId: rx.visitId, patientName: (await db.patients.get(rx.patientId))?.name }
+      const rx = rxById.get(m.refId)
+      if (rx) row.visit = { patientId: rx.patientId, visitId: rx.visitId, patientName: patientNameById.get(rx.patientId) }
       else {
-        const bill = await db.bills.get(m.refId)
-        if (bill) row.bill = { billId: bill.id, billNo: bill.billNo, patientId: bill.patientId, patientName: (await db.patients.get(bill.patientId))?.name }
+        const bill = billById.get(m.refId)
+        if (bill) row.bill = { billId: bill.id, billNo: bill.billNo, patientId: bill.patientId, patientName: patientNameById.get(bill.patientId) }
       }
     }
-    out.push(row)
-  }
-  return out
+    return row
+  })
 }
 
 // Stock items for a prescription row's picker (non-deleted, potency matched

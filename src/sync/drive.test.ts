@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createDriveClient, DEFAULT_API_BASE, DEFAULT_UPLOAD_BASE, isMockDrive } from './drive'
+import { createDriveClient, DEFAULT_API_BASE, DEFAULT_UPLOAD_BASE, isMockDrive, MULTIPART_LIMIT } from './drive'
 import { DriveError } from './types'
 
 interface Call {
@@ -72,6 +72,41 @@ describe('Drive REST client', () => {
     const media = parts[2].split('\r\n\r\n')[1].replace(/\r\n$/, '')
     expect([...media].map((c) => c.charCodeAt(0))).toEqual([0, 1, 2, 255])
     expect(parts[3].trim()).toBe('--')
+  })
+
+  it('uses resumable upload for payloads above the multipart limit', async () => {
+    const session = 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=abc'
+    const { drive, calls } = client([
+      new Response('', { status: 200, headers: { Location: session } }),
+      json({ id: 'big', name: 'blob-big', version: '1' }),
+    ])
+    const bytes = new Uint8Array(MULTIPART_LIMIT + 1)
+    bytes[0] = 7
+    bytes[bytes.length - 1] = 9
+    const f = await drive.create('blob-big', bytes, 'application/pdf')
+    expect(f.id).toBe('big')
+    expect(calls).toHaveLength(2)
+    expect(calls[0].url).toContain(`${DEFAULT_UPLOAD_BASE}/files?uploadType=resumable`)
+    expect(calls[0].init.method).toBe('POST')
+    expect(calls[0].init.headers['X-Upload-Content-Type']).toBe('application/pdf')
+    expect(calls[0].init.headers['X-Upload-Content-Length']).toBe(String(bytes.byteLength))
+    expect(JSON.parse(calls[0].init.body as string)).toEqual({
+      name: 'blob-big',
+      parents: ['appDataFolder'],
+      mimeType: 'application/pdf',
+    })
+    expect(calls[1].url).toBe(session)
+    expect(calls[1].init.method).toBe('PUT')
+    expect(calls[1].init.headers['Content-Type']).toBe('application/pdf')
+    const uploaded = new Uint8Array(await (calls[1].init.body as Blob).arrayBuffer())
+    expect(uploaded.byteLength).toBe(bytes.byteLength)
+    expect(uploaded[0]).toBe(7)
+    expect(uploaded[uploaded.length - 1]).toBe(9)
+  })
+
+  it('fails clearly if resumable upload returns no Location header', async () => {
+    const { drive } = client([new Response('', { status: 200 })])
+    await expect(drive.create('blob-big', new Uint8Array(MULTIPART_LIMIT + 1))).rejects.toThrow(/session URL/)
   })
 
   it('updates file content with PATCH uploadType=media', async () => {

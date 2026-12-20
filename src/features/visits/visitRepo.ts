@@ -193,11 +193,22 @@ export interface FollowUpDue {
 export async function followUpsDue(today: string): Promise<FollowUpDue[]> {
   const candidates = await db.visits.where('followUpDate').belowOrEqual(today).filter((v) => v.deleted === 0).toArray()
   const patientIds = [...new Set(candidates.map((v) => v.patientId))]
+  if (!patientIds.length) return []
+  const livePatients = (await db.patients.bulkGet(patientIds)).filter((p): p is Patient => !!p && p.deleted === 0)
+  if (!livePatients.length) return []
+  const allVisits = await db.visits
+    .where('patientId')
+    .anyOf(livePatients.map((p) => p.id))
+    .filter((v) => v.deleted === 0)
+    .toArray()
+  const latestByPatient = new Map<string, Visit>()
+  for (const v of allVisits) {
+    const cur = latestByPatient.get(v.patientId)
+    if (!cur || byDateThenCreated(v, cur) > 0) latestByPatient.set(v.patientId, v)
+  }
   const out: FollowUpDue[] = []
-  for (const pid of patientIds) {
-    const patient = await db.patients.get(pid)
-    if (!patient || patient.deleted) continue
-    const latest = (await visitsForPatient(pid))[0]
+  for (const patient of livePatients) {
+    const latest = latestByPatient.get(patient.id)
     if (latest?.followUpDate && latest.followUpDate <= today) {
       out.push({ patient, visit: latest, followUpDate: latest.followUpDate, overdue: latest.followUpDate < today })
     }

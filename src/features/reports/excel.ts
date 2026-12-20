@@ -16,10 +16,16 @@ const NUMBER_FORMAT: Partial<Record<ColType, string>> = {
   int: '0',
 }
 
+// Prefix leading formula characters so user-entered names or notes cannot
+// execute as formulas when opened in Excel or LibreOffice.
+export function safeExcelString(s: string): string {
+  return /^[=+\-@\t\r]/.test(s) ? `'${s}` : s
+}
+
 function excelValue(v: Cell, type: ColType): string | number {
   if (v == null) return ''
   if (type === 'date' && typeof v === 'string') return formatDate(v)
-  return v
+  return typeof v === 'string' ? safeExcelString(v) : v
 }
 
 export function safeSheetName(name: string, taken: Set<string>): string {
@@ -51,7 +57,7 @@ function tableSheet(X: XLSX, heading: string, t: ReportTable): WorkSheet {
 }
 
 export function reportHeading(report: Pick<ReportResult, 'title' | 'range'>, clinicName: string): string {
-  return [clinicName || 'Clinic', report.title, rangeLabel(report.range)].join(' — ')
+  return safeExcelString([clinicName || 'Clinic', report.title, rangeLabel(report.range)].join(' — '))
 }
 
 const POINTS_FORMAT = '+0.0" pts";-0.0" pts";0.0" pts"'
@@ -112,7 +118,10 @@ export function buildSheetsWorkbook(X: XLSX, sheets: { name: string; rows: Recor
   const wb = X.utils.book_new()
   const taken = new Set<string>()
   for (const s of sheets) {
-    const ws = s.rows.length ? X.utils.json_to_sheet(s.rows) : X.utils.aoa_to_sheet([['(no records)']])
+    const safeRows = s.rows.map((row) =>
+      Object.fromEntries(Object.entries(row).map(([k, v]) => [k, typeof v === 'string' ? safeExcelString(v) : v])),
+    )
+    const ws = safeRows.length ? X.utils.json_to_sheet(safeRows) : X.utils.aoa_to_sheet([['(no records)']])
     X.utils.book_append_sheet(wb, ws, safeSheetName(s.name, taken))
   }
   return wb

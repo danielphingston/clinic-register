@@ -773,4 +773,34 @@ describe('encryption', () => {
     await ea.sync()
     expect(driveText(drive)).not.toContain('Secretname')
   })
+
+  it('rejects a plaintext table or blob when the manifest requires encryption', async () => {
+    const { drive, ea, hash } = await setup()
+    await ea.setEncryption('secret-pass')
+    const eb = engine(device('b'), drive, 'B')
+    expect(await eb.unlock('secret-pass')).toBe(true)
+
+    // Tamper: replace the patients file with plaintext JSON.
+    const m = manifestOf(drive)
+    const pId = m.tables.patients!.fileId
+    drive.files.get(pId)!.data = new TextEncoder().encode(JSON.stringify({ schema: 1, table: 'patients', records: [] }))
+    await expect(eb.sync()).rejects.toThrow(/not encrypted/)
+
+    // Restore valid encrypted sync, then tamper with a blob to plaintext.
+    await ea.setEncryption('secret-pass')
+    const blobFile = drive.byName(blobName(hash, manifestOf(drive).gen))[0]
+    blobFile.data = new TextEncoder().encode('PLAINTEXT-TAMPERED')
+    const ec = engine(device('c'), drive, 'C')
+    expect(await ec.unlock('secret-pass')).toBe(true)
+    await expect(ec.downloadBlob(hash)).rejects.toThrow(/not encrypted/)
+  })
+
+  it('rejects a Drive table file whose internal table name does not match the manifest', async () => {
+    const { drive } = await setup()
+    const eb = engine(device('b'), drive, 'B')
+    const m = manifestOf(drive)
+    const pId = m.tables.patients!.fileId
+    drive.files.get(pId)!.data = new TextEncoder().encode(JSON.stringify({ schema: 1, table: 'bills', records: [] }))
+    await expect(eb.sync()).rejects.toThrow(/table mismatch/)
+  })
 })
