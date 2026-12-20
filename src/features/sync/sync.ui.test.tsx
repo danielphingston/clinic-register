@@ -7,7 +7,8 @@ import { ClinicDB, db } from '../../db/db'
 import { newRecord } from '../../db/repo'
 import type { Patient } from '../../db/types'
 import { createDriveClient } from '../../sync/drive'
-import { LOCK, MANIFEST, SyncEngine } from '../../sync/engine'
+import { LOCK, MANIFEST, PRE_MIGRATION_PREFIX, SyncEngine } from '../../sync/engine'
+import { listSafetyBackups, saveSafetyBackup } from '../../sync/localMigration'
 import { FakeDrive } from '../../sync/fakeDrive'
 import { syncService, OWNER_KEY, type SyncStatus } from '../../sync/service'
 import { chipLabel } from './syncLabels'
@@ -277,5 +278,46 @@ describe('sync UI', () => {
     const notice = await screen.findByTestId('renumber-notice')
     expect(notice).toHaveTextContent(`Patient OP-${YEAR}-00001 → OP-${YEAR}-00002`)
     expect(await db.patients.count()).toBe(2)
+  })
+
+  it('lets the user delete old local and Google Drive pre-migration safety backups with confirmation', async () => {
+    await db.kv.put({ key: OWNER_KEY, value: '1', updatedAt: 1 })
+    await db.patients.add(newRecord<Patient>({ opNo: `OP-${YEAR}-00001`, name: 'Asha' }))
+    await saveSafetyBackup({
+      id: 'local-pre-1',
+      createdAt: Date.now(),
+      fromSchema: 1,
+      toSchema: 2,
+      source: 'local',
+      fileName: 'clinic-register-local-backup-pre-v1-to-v2.json',
+      recordCount: 4,
+      json: '{"schema":1}',
+    })
+    const drivePre = await drive.create(
+      `${PRE_MIGRATION_PREFIX}2-from-v1-2026-01-01.json`,
+      new TextEncoder().encode('{"schema":1}'),
+    )
+
+    const user = userEvent.setup()
+    open('/settings?tab=data')
+    await waitFor(() => expect(screen.getByTestId('sync-settings-status')).toHaveTextContent(/Synced just now/))
+
+    // Delete local safety backup via inline confirmation.
+    const localBox = await screen.findByTestId('safety-backups')
+    expect(localBox).toHaveTextContent('v1 → v2 (local, 4 records)')
+    await user.click(within(localBox).getByRole('button', { name: 'Delete' }))
+    await user.click(within(localBox).getByRole('button', { name: 'Confirm delete' }))
+    await waitFor(async () => expect(await listSafetyBackups()).toHaveLength(0))
+    expect(screen.queryByTestId('safety-backups')).not.toBeInTheDocument()
+
+    // Check and delete old Google Drive pre-migration backup via inline confirmation.
+    const driveBox = screen.getByTestId('drive-safety-backups')
+    await user.click(within(driveBox).getByRole('button', { name: 'Check Drive' }))
+    expect(await within(driveBox).findByText(new RegExp(drivePre.name))).toBeInTheDocument()
+    await user.click(within(driveBox).getByRole('button', { name: 'Delete' }))
+    await user.click(within(driveBox).getByRole('button', { name: 'Confirm delete' }))
+    expect(await within(driveBox).findByText(/No old pre-migration backups on Google Drive/)).toBeInTheDocument()
+    expect(drive.files.has(drivePre.id)).toBe(false)
+    expect(drive.byName(MANIFEST)).toHaveLength(1)
   })
 })

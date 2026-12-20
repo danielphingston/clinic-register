@@ -4,7 +4,7 @@ import type { Patient, Visit } from '../db/types'
 import { exportBackup, importBackup } from './backup'
 import { MANIFEST, PRE_MIGRATION_PREFIX, SCHEMA, SyncEngine } from './engine'
 import { FakeDrive } from './fakeDrive'
-import { applyLocalMigration, checkLocalMigration, DB_SCHEMA_KEY, listSafetyBackups } from './localMigration'
+import { applyLocalMigration, checkLocalMigration, clearSafetyBackups, DB_SCHEMA_KEY, deleteSafetyBackup, listSafetyBackups, SAFETY_BACKUPS_KEY, saveSafetyBackup } from './localMigration'
 import {
   buildBulkResolutions,
   CURRENT_SCHEMA,
@@ -226,6 +226,53 @@ describe('versioned backups and safety backup before migration', () => {
     expect(JSON.parse(new TextDecoder().decode(preBackups[0].data)).schema).toBe(1)
     expect((await localDb.patients.get('p1'))?.caseProfile?.constitution).toBe('Chilly')
     expect((await localDb.visits.get('v1'))?.caseNotes.constitution).toBeUndefined()
+
+    await eng.dispose()
+    await localDb.delete()
+  })
+
+  it('deletes individual or all local pre-migration safety backups', async () => {
+    await saveSafetyBackup(
+      { id: 'sb-1', createdAt: 1000, fromSchema: 1, toSchema: 2, source: 'local', fileName: 'a.json', recordCount: 2, json: '{}' },
+      db,
+    )
+    await saveSafetyBackup(
+      { id: 'sb-2', createdAt: 2000, fromSchema: 1, toSchema: 2, source: 'backup', fileName: 'b.json', recordCount: 3, json: '{}' },
+      db,
+    )
+    expect(await listSafetyBackups(db)).toHaveLength(2)
+    expect(await deleteSafetyBackup('missing-id', db)).toBe(false)
+    expect(await deleteSafetyBackup('sb-1', db)).toBe(true)
+    expect((await listSafetyBackups(db)).map((b) => b.id)).toEqual(['sb-2'])
+
+    expect(await clearSafetyBackups(db)).toBe(1)
+    expect(await listSafetyBackups(db)).toEqual([])
+    expect(await db.kv.get(SAFETY_BACKUPS_KEY)).toBeUndefined()
+  })
+
+  it('lists and deletes old Drive pre-migration backups while refusing to delete active sync files', async () => {
+    const drive = new FakeDrive()
+    const m = await drive.create(MANIFEST, new TextEncoder().encode('{}'))
+    const dFile = await drive.create('data-patients.json', new TextEncoder().encode('{}'))
+    const pre1 = await drive.create(`${PRE_MIGRATION_PREFIX}2-from-v1-2026-01-01.json`, new TextEncoder().encode('{"schema":1}'))
+    const pre2 = await drive.create(`${PRE_MIGRATION_PREFIX}2-from-v1-2026-02-01.json`, new TextEncoder().encode('{"schema":1}'))
+
+    const localDb = new ClinicDB(`mig-del-${crypto.randomUUID()}`)
+    await localDb.open()
+    const eng = new SyncEngine({ db: localDb, drive, deviceId: 'dev-a' })
+
+    const listed = await eng.listPreMigrationBackups()
+    expect(listed.map((f) => f.id).sort()).toEqual([pre1.id, pre2.id].sort())
+
+    // Deleting a pre-migration backup succeeds.
+    await eng.deletePreMigrationBackup(pre1.id)
+    expect((await eng.listPreMigrationBackups()).map((f) => f.id)).toEqual([pre2.id])
+
+    // Refuses to delete manifest.json or data-patients.json.
+    await expect(eng.deletePreMigrationBackup(m.id)).rejects.toThrow(/Refusing to delete/)
+    await expect(eng.deletePreMigrationBackup(dFile.id)).rejects.toThrow(/Refusing to delete/)
+    expect(drive.files.has(m.id)).toBe(true)
+    expect(drive.files.has(dFile.id)).toBe(true)
 
     await eng.dispose()
     await localDb.delete()

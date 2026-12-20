@@ -6,7 +6,7 @@ import { getDeviceId, getDeviceName } from './device'
 import { NeedPassphraseError, SyncEngine, type SyncProgress, type SyncResult } from './engine'
 import { MigrationConflictError, type MigrationPlan, type ResolutionMap } from './migrations'
 import { onLocalChange, pendingCount, resetTracking } from './tracking'
-import { DriveError, type DriveClient, type LockInfo, type Manifest } from './types'
+import { DriveError, type DriveClient, type DriveFile, type LockInfo, type Manifest } from './types'
 
 // App-level sync controller: owns the engine for the app database, decides
 // when to sync (start, back online, 30 s after edits, tab hidden, manual) and
@@ -301,6 +301,18 @@ export class SyncService {
     const engine = this.getEngine()
     if (!engine) return { exists: false, encrypted: false }
     return engine.remoteInfo()
+  }
+
+  async listDrivePreMigrationBackups(): Promise<DriveFile[]> {
+    const engine = this.getEngine()
+    if (!engine) return []
+    return engine.listPreMigrationBackups()
+  }
+
+  async deleteDrivePreMigrationBackup(fileId: string): Promise<void> {
+    const engine = this.getEngine()
+    if (!engine) throw new Error('Sync is not set up')
+    await engine.deletePreMigrationBackup(fileId)
   }
 
   async resolveMigration(resolutions: ResolutionMap): Promise<SyncResult | null> {

@@ -5,7 +5,8 @@ import { db } from '../../db/db'
 import { timeAgo, toISODate } from '../../lib/format'
 import { SYNC_KEY_KV } from '../../sync/engine'
 import { exportBackup, importBackup } from '../../sync/backup'
-import { listSafetyBackups } from '../../sync/localMigration'
+import { clearSafetyBackups, deleteSafetyBackup, listSafetyBackups } from '../../sync/localMigration'
+import type { DriveFile } from '../../sync/types'
 import { CURRENT_SCHEMA, MigrationConflictError, type MigrationPlan, type ResolutionMap } from '../../sync/migrations'
 import { MigrationModal } from './MigrationModal'
 import { getDeviceName, setDeviceName } from '../../sync/device'
@@ -328,17 +329,87 @@ function saveFile(name: string, text: string) {
   setTimeout(() => URL.revokeObjectURL(url), 10_000)
 }
 
+function formatBytes(size?: string): string {
+  const n = Number(size)
+  if (!Number.isFinite(n) || n <= 0) return ''
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`
+}
+
 function Backup() {
+  const status = useSyncStatus()
   const [withFiles, setWithFiles] = useState(false)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
+  const [confirmLocalId, setConfirmLocalId] = useState<string | null>(null)
+  const [confirmClearAll, setConfirmClearAll] = useState(false)
+  const [driveBackups, setDriveBackups] = useState<DriveFile[] | null>(null)
+  const [driveBusy, setDriveBusy] = useState(false)
+  const [confirmDriveId, setConfirmDriveId] = useState<string | null>(null)
   const [pendingImport, setPendingImport] = useState<{
     text: string
     plan: MigrationPlan
     safetyBackup?: { fileName: string; json: string }
   } | null>(null)
   const safetyBackups = useLiveQuery(async () => listSafetyBackups(), [])
+
+  async function doDeleteLocalBackup(id: string) {
+    setBusy(true)
+    setError('')
+    try {
+      const removed = await deleteSafetyBackup(id)
+      setConfirmLocalId(null)
+      if (removed) setMessage('Deleted old pre-migration safety backup from this device.')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function doClearLocalBackups() {
+    setBusy(true)
+    setError('')
+    try {
+      const count = await clearSafetyBackups()
+      setConfirmClearAll(false)
+      setConfirmLocalId(null)
+      if (count > 0) setMessage(`Deleted ${count} old pre-migration safety backup${count === 1 ? '' : 's'} from this device.`)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function loadDriveBackups() {
+    setDriveBusy(true)
+    setError('')
+    try {
+      setDriveBackups(await syncService.listDrivePreMigrationBackups())
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setDriveBusy(false)
+    }
+  }
+
+  async function doDeleteDriveBackup(file: DriveFile) {
+    setDriveBusy(true)
+    setError('')
+    try {
+      await syncService.deleteDrivePreMigrationBackup(file.id)
+      setDriveBackups((prev) => (prev ? prev.filter((f) => f.id !== file.id) : prev))
+      setConfirmDriveId(null)
+      setMessage(`Deleted ${file.name} from Google Drive.`)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setDriveBusy(false)
+    }
+  }
 
   async function doExport() {
     setBusy(true)
@@ -432,23 +503,145 @@ function Backup() {
       )}
       {safetyBackups && safetyBackups.length > 0 && (
         <div className="mt-3 rounded-md border border-slate-200 bg-slate-50 p-3 text-xs" data-testid="safety-backups">
-          <p className="font-medium text-slate-700">Pre-migration safety backups</p>
-          <ul className="mt-1.5 space-y-1">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-medium text-slate-700">Pre-migration safety backups (this device)</p>
+            {safetyBackups.length > 1 && (
+              confirmClearAll ? (
+                <span className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    className="font-medium text-red-700 underline"
+                    disabled={busy}
+                    onClick={() => void doClearLocalBackups()}
+                  >
+                    Confirm delete all
+                  </button>
+                  <button type="button" className="text-slate-600 underline" onClick={() => setConfirmClearAll(false)}>
+                    Cancel
+                  </button>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className="text-red-700 underline"
+                  disabled={busy}
+                  onClick={() => {
+                    setConfirmLocalId(null)
+                    setConfirmClearAll(true)
+                  }}
+                >
+                  Delete all
+                </button>
+              )
+            )}
+          </div>
+          <ul className="mt-1.5 space-y-1.5">
             {safetyBackups.map((b) => (
               <li key={b.id} className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-slate-600">
                   v{b.fromSchema} → v{b.toSchema} ({b.source}, {b.recordCount} records)
                 </span>
-                <button
-                  type="button"
-                  className="text-brand-700 underline"
-                  onClick={() => saveFile(b.fileName, b.json)}
-                >
-                  Download
-                </button>
+                <span className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    className="text-brand-700 underline"
+                    onClick={() => saveFile(b.fileName, b.json)}
+                  >
+                    Download
+                  </button>
+                  {confirmLocalId === b.id ? (
+                    <>
+                      <button
+                        type="button"
+                        className="font-medium text-red-700 underline"
+                        disabled={busy}
+                        onClick={() => void doDeleteLocalBackup(b.id)}
+                      >
+                        Confirm delete
+                      </button>
+                      <button type="button" className="text-slate-600 underline" onClick={() => setConfirmLocalId(null)}>
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="text-red-700 underline"
+                      disabled={busy}
+                      onClick={() => {
+                        setConfirmClearAll(false)
+                        setConfirmLocalId(b.id)
+                      }}
+                    >
+                      Delete
+                    </button>
+                  )}
+                </span>
               </li>
             ))}
           </ul>
+        </div>
+      )}
+      {status.phase !== 'disabled' && (
+        <div className="mt-3 rounded-md border border-slate-200 bg-slate-50 p-3 text-xs" data-testid="drive-safety-backups">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-medium text-slate-700">Old pre-migration backups on Google Drive</p>
+            <button
+              type="button"
+              className="text-brand-700 underline"
+              disabled={driveBusy}
+              onClick={() => void loadDriveBackups()}
+            >
+              {driveBusy ? 'Checking…' : driveBackups === null ? 'Check Drive' : 'Refresh'}
+            </button>
+          </div>
+          {driveBackups === null ? (
+            <p className="mt-1 text-slate-500">
+              After a Drive schema upgrade, the old snapshot is kept on Drive until you decide to delete it.
+            </p>
+          ) : driveBackups.length === 0 ? (
+            <p className="mt-1 text-slate-500">No old pre-migration backups on Google Drive.</p>
+          ) : (
+            <ul className="mt-1.5 space-y-1.5">
+              {driveBackups.map((f) => {
+                const sz = formatBytes(f.size)
+                return (
+                  <li key={f.id} className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="min-w-0 break-all text-slate-600">
+                      {f.name}
+                      {sz ? ` (${sz})` : ''}
+                    </span>
+                    <span className="flex shrink-0 items-center gap-2">
+                      {confirmDriveId === f.id ? (
+                        <>
+                          <button
+                            type="button"
+                            className="font-medium text-red-700 underline"
+                            disabled={driveBusy}
+                            onClick={() => void doDeleteDriveBackup(f)}
+                          >
+                            Confirm delete
+                          </button>
+                          <button type="button" className="text-slate-600 underline" onClick={() => setConfirmDriveId(null)}>
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="text-red-700 underline"
+                          disabled={driveBusy}
+                          onClick={() => setConfirmDriveId(f.id)}
+                        >
+                          Delete
+                        </button>
+                      )}
+                    </span>
+                  </li>
+                )
+              })}
+            </ul>
+          )}
         </div>
       )}
       {pendingImport && (

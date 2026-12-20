@@ -39,6 +39,25 @@ export async function saveSafetyBackup(record: SafetyBackupRecord, d: ClinicDB =
   })
 }
 
+export async function deleteSafetyBackup(id: string, d: ClinicDB = appDb): Promise<boolean> {
+  return d.transaction('rw', d.kv, async () => {
+    const existing = ((await d.kv.get(SAFETY_BACKUPS_KEY))?.value as SafetyBackupRecord[] | undefined) ?? []
+    const next = existing.filter((b) => b.id !== id)
+    if (next.length === existing.length) return false
+    if (next.length === 0) await d.kv.delete(SAFETY_BACKUPS_KEY)
+    else await d.kv.put({ key: SAFETY_BACKUPS_KEY, value: next, updatedAt: Date.now() })
+    return true
+  })
+}
+
+export async function clearSafetyBackups(d: ClinicDB = appDb): Promise<number> {
+  return d.transaction('rw', d.kv, async () => {
+    const existing = ((await d.kv.get(SAFETY_BACKUPS_KEY))?.value as SafetyBackupRecord[] | undefined) ?? []
+    await d.kv.delete(SAFETY_BACKUPS_KEY)
+    return existing.length
+  })
+}
+
 export function safetyFileName(prefix: string, fromSchema: number, toSchema: number, now = new Date()): string {
   const stamp = `${toISODate(now)}-${String(now.getHours()).padStart(2, '0')}-${String(now.getMinutes()).padStart(2, '0')}`
   return `clinic-register-${prefix}-pre-v${fromSchema}-to-v${toSchema}-${stamp}.json`

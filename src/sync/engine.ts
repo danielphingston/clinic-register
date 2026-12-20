@@ -856,6 +856,28 @@ export class SyncEngine {
     })
   }
 
+  // ---- managing old pre-migration safety backups on Drive ----
+
+  listPreMigrationBackups(): Promise<DriveFile[]> {
+    return this.exclusive(async () => {
+      const files = await this.drive.list()
+      return files
+        .filter((f) => f.name.startsWith(PRE_MIGRATION_PREFIX))
+        .sort((a, b) => (b.modifiedTime ?? b.createdTime ?? '').localeCompare(a.modifiedTime ?? a.createdTime ?? ''))
+    })
+  }
+
+  deletePreMigrationBackup(fileId: string): Promise<void> {
+    return this.exclusive(async () => {
+      const meta = await this.drive.getMeta(fileId)
+      if (!meta.name.startsWith(PRE_MIGRATION_PREFIX)) {
+        throw new Error(`Refusing to delete non-pre-migration Drive file: ${meta.name}`)
+      }
+      await this.drive.remove(fileId)
+      this.listing = null
+    })
+  }
+
   // ---- local erase (switching Google accounts) ----
 
   async eraseLocal(): Promise<void> {
