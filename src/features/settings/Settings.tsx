@@ -6,6 +6,7 @@ import type { CandidateLine, CertificateKind, CertTypeSettings, ClinicSettings, 
 import { RemediesSettings } from '../remedies/RemediesSettings'
 import { StorageCard } from '../attachments/StorageCard'
 import { SyncSettings } from '../sync/SyncSettings'
+import { syncService } from '../../sync/service'
 import { validateSessions } from '../appointments/clinicHours'
 import { NotificationSettings } from '../reminders/NotificationSettings'
 import { ExportAllCard } from '../reports/ExportAllCard'
@@ -147,6 +148,8 @@ function CertTypeFields({ kind, value, onChange }: { kind: CertificateKind; valu
 
 export function Settings() {
   const { profile, signOut } = useAuth()
+  const [confirmWipe, setConfirmWipe] = useState(false)
+  const [wiping, setWiping] = useState(false)
   const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
   const requested = params.get('tab')
@@ -515,9 +518,50 @@ export function Settings() {
           Signing out does not delete data on this device. Signing in with a different Google account later asks before
           anything is erased; two accounts' data is never mixed.
         </p>
-        <button className="btn-ghost border border-slate-300" onClick={() => signOut().then(() => navigate('/', { replace: true }))}>
-          Sign out
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button className="btn-ghost border border-slate-300" onClick={() => signOut().then(() => navigate('/', { replace: true }))}>
+            Sign out
+          </button>
+          {!confirmWipe && (
+            <button
+              type="button"
+              className="btn-ghost border border-red-300 text-red-700"
+              onClick={() => setConfirmWipe(true)}
+            >
+              Sign out and wipe this device
+            </button>
+          )}
+        </div>
+        {confirmWipe && (
+          <div className="rounded-md bg-red-50 p-3 text-sm text-red-800">
+            <p>
+              All clinic data and the cached backup key on this device will be permanently removed. Your Google Drive
+              backup is not affected.
+            </p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button
+                type="button"
+                className="btn bg-red-600 text-white hover:bg-red-700"
+                disabled={wiping}
+                onClick={async () => {
+                  setWiping(true)
+                  try {
+                    await syncService.eraseLocal()
+                    await signOut()
+                    navigate('/', { replace: true })
+                  } finally {
+                    setWiping(false)
+                  }
+                }}
+              >
+                {wiping ? 'Wiping…' : 'Yes, wipe this device and sign out'}
+              </button>
+              <button type="button" className="btn-ghost" disabled={wiping} onClick={() => setConfirmWipe(false)}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
       </div>
           )}
         </div>

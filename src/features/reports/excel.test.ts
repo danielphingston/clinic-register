@@ -6,7 +6,7 @@ import { createBill } from '../billing/billingRepo'
 import { seedRemedies, seedRemedyId } from '../remedies/remedyRepo'
 import { buildReport, changeLine, formatCell, pctChange, tileChange, type ReportResult } from './reportDefs'
 import { periodOf } from '../../lib/period'
-import { buildReportWorkbook, buildSheetsWorkbook, reportFileName, safeSheetName } from './excel'
+import { buildReportWorkbook, buildSheetsWorkbook, reportFileName, safeExcelString, safeSheetName } from './excel'
 import { addExpense } from '../expenses/expenseRepo'
 import { allDataSheets } from './exportAll'
 import { printReportPath, readReportState, reportSearch } from './reportUrl'
@@ -93,6 +93,17 @@ describe('Excel export', () => {
     const modes = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets['Collections by mode'], { header: 1 })
     expect(modes[0]).toEqual(['Clinic — Revenue — 01 Oct 2026 to 31 Oct 2026'])
     expect(modes.slice(2)).toEqual([['Mode', 'Amount'], ['Cash', 0], ['UPI', 300.5], ['Card', 0], ['Other', 0], ['Total', 300.5]])
+  })
+
+  it('neutralizes leading Excel formula characters in exported strings', () => {
+    expect(safeExcelString('=HYPERLINK("http://evil")')).toBe(`'=HYPERLINK("http://evil")`)
+    expect(safeExcelString('+1234')).toBe(`'+1234`)
+    expect(safeExcelString('-1+1')).toBe(`'-1+1`)
+    expect(safeExcelString('@SUM(A1:A2)')).toBe(`'@SUM(A1:A2)`)
+    expect(safeExcelString('Asha')).toBe('Asha')
+    const wb = roundTrip(buildSheetsWorkbook(XLSX, [{ name: 'Patients', rows: [{ Name: '=1+1', Age: 30 }] }]))
+    const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets.Patients)
+    expect(rows[0]).toEqual({ Name: "'=1+1", Age: 30 })
   })
 
   it('keeps sheet names valid and unique', () => {

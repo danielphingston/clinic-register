@@ -355,8 +355,8 @@ export class SyncService {
     return engine.requestBlob(hash)
   }
 
-  // Wipes this device's data (switching to another Google account).
-  async eraseLocal(newOwner: string) {
+  // Wipes this device's data (switching Google accounts or signing out on a shared PC).
+  async eraseLocal(newOwner?: string) {
     this.stop()
     const engine = this.getEngine()
     if (engine) await engine.eraseLocal()
@@ -364,7 +364,7 @@ export class SyncService {
       for (const t of this.database.tables) await t.clear()
     })
     resetTracking(this.database.name)
-    await this.database.kv.put({ key: OWNER_KEY, value: newOwner, updatedAt: Date.now() })
+    if (newOwner) await this.database.kv.put({ key: OWNER_KEY, value: newOwner, updatedAt: Date.now() })
     this.set({ lastSyncAt: undefined, pending: 0, encrypted: undefined, lock: null })
   }
 }

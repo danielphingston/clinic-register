@@ -271,15 +271,19 @@ export class SyncEngine {
   }
 
   private async decode(bytes: Uint8Array, key: CryptoKey | null): Promise<Uint8Array> {
+    if (key && !isEncrypted(bytes)) throw new Error('Drive file is not encrypted')
     if (!isEncrypted(bytes)) return bytes
     if (!key) throw new NeedPassphraseError()
     return decrypt(key, bytes)
   }
 
-  private async readTableFile(id: string, key: CryptoKey | null): Promise<unknown[]> {
+  private async readTableFile(id: string, key: CryptoKey | null, expectedTable?: SyncTableName): Promise<unknown[]> {
     const raw = await this.decode(await this.drive.download(id), key)
-    const parsed = JSON.parse(dec.decode(raw)) as { records?: unknown }
+    const parsed = JSON.parse(dec.decode(raw)) as { table?: unknown; records?: unknown }
     if (!Array.isArray(parsed.records)) throw new Error('Drive data file is damaged')
+    if (expectedTable && typeof parsed.table === 'string' && parsed.table !== expectedTable) {
+      throw new Error(`Drive data file table mismatch (expected ${expectedTable}, got ${parsed.table})`)
+    }
     return parsed.records
   }
 
@@ -387,7 +391,7 @@ export class SyncEngine {
       const records: unknown[] = []
       for (const id of ids) {
         try {
-          records.push(...(await this.readTableFile(id, key)))
+          records.push(...(await this.readTableFile(id, key, t)))
         } catch (e) {
           // A file the manifest points at is gone (e.g. swept after a race).
           // Our full copy gets pushed in its place.
@@ -630,7 +634,7 @@ export class SyncEngine {
       if (!again) return false
       bytes = await this.drive.download(again.id)
     }
-    const key = isEncrypted(bytes) ? await this.requireKey(manifest) : null
+    const key = manifest.encrypted || isEncrypted(bytes) ? await this.requireKey(manifest) : null
     const plain = await this.decode(bytes, key)
     const att = await this.db.attachments.where('blobHash').equals(hash).first()
     await putDownloadedBlob(hash, new Blob([plain as Uint8Array<ArrayBuffer>], { type: att?.mime ?? '' }), this.db)

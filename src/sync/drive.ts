@@ -7,6 +7,8 @@ export const DEFAULT_API_BASE = 'https://www.googleapis.com/drive/v3'
 export const DEFAULT_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3'
 const FIELDS = 'id,name,version,modifiedTime,createdTime,size'
 const RETRY_STATUS = new Set([429, 500, 502, 503, 504])
+// Drive's multipart endpoint caps payloads at 5 MB; switch to resumable below that to leave headroom for metadata.
+export const MULTIPART_LIMIT = 4 * 1024 * 1024
 
 export interface DriveClientOptions {
   // Returns an access token; `refresh` forces a new one after a 401.
@@ -112,9 +114,27 @@ export function createDriveClient(opts: DriveClientOptions): DriveClient {
       return new Uint8Array(await res.arrayBuffer())
     },
 
-    create(name, data, mimeType = 'application/octet-stream') {
-      const boundary = `clinicreg${crypto.randomUUID().replace(/-/g, '')}`
+    async create(name, data, mimeType = 'application/octet-stream') {
       const meta = JSON.stringify({ name, parents: ['appDataFolder'], mimeType })
+      if (data.byteLength > MULTIPART_LIMIT) {
+        const init = await request(`${upload}/files?uploadType=resumable&fields=${FIELDS}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json; charset=UTF-8',
+            'X-Upload-Content-Type': mimeType,
+            'X-Upload-Content-Length': String(data.byteLength),
+          },
+          body: meta,
+        })
+        const sessionUrl = init.headers.get('location')
+        if (!sessionUrl) throw new DriveError(init.status, 'Drive resumable upload did not return a session URL')
+        return json<DriveFile>(sessionUrl, {
+          method: 'PUT',
+          headers: { 'Content-Type': mimeType },
+          body: new Blob([data as Uint8Array<ArrayBuffer>]),
+        })
+      }
+      const boundary = `clinicreg${crypto.randomUUID().replace(/-/g, '')}`
       const body = new Blob([
         `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n`,
         `--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`,

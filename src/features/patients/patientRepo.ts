@@ -75,34 +75,39 @@ function clean(input: PatientInput): Omit<PatientInput, 'opNo'> {
 export async function createPatient(input: PatientInput): Promise<Patient> {
   if (!input.name.trim()) throw new Error('Name is required')
   const entered = input.opNo?.trim()
-  if (entered) await assertOpNoFree(entered)
-  const opNo = entered || (await autoOpNo())
-  return insert<Patient>(db.patients, { ...clean(input), opNo, opDeviceId: getDeviceId() })
+  const cleaned = clean(input)
+  return db.transaction('rw', [db.patients, db.kv], async () => {
+    if (entered) await assertOpNoFree(entered)
+    const opNo = entered || (await autoOpNo())
+    return insert<Patient>(db.patients, { ...cleaned, opNo, opDeviceId: getDeviceId() })
+  })
 }
 
 export async function updatePatient(id: string, input: PatientInput): Promise<void> {
   if (!input.name.trim()) throw new Error('Name is required')
   const c: Partial<Patient> = clean(input)
   const opNo = input.opNo?.trim()
-  if (opNo) {
-    await assertOpNoFree(opNo, id)
-    c.opNo = opNo
-    const before = await db.patients.get(id)
-    if (before && before.opNo !== opNo) {
-      const change: OpNoChange = { from: before.opNo, to: opNo, at: Date.now(), reason: 'edit', deviceId: getDeviceId() }
-      c.opNoHistory = [...(before.opNoHistory ?? []), change]
+  await db.transaction('rw', [db.patients, db.kv], async () => {
+    if (opNo) {
+      await assertOpNoFree(opNo, id)
+      c.opNo = opNo
+      const before = await db.patients.get(id)
+      if (before && before.opNo !== opNo) {
+        const change: OpNoChange = { from: before.opNo, to: opNo, at: Date.now(), reason: 'edit', deviceId: getDeviceId() }
+        c.opNoHistory = [...(before.opNoHistory ?? []), change]
+      }
     }
-  }
-  // Explicit undefined clears fields the user emptied.
-  await update<Patient>(db.patients, id, {
-    dob: undefined,
-    age: undefined,
-    ageAsOf: undefined,
-    sex: undefined,
-    phone: undefined,
-    address: undefined,
-    notes: undefined,
-    ...c,
+    // Explicit undefined clears fields the user emptied.
+    await update<Patient>(db.patients, id, {
+      dob: undefined,
+      age: undefined,
+      ageAsOf: undefined,
+      sex: undefined,
+      phone: undefined,
+      address: undefined,
+      notes: undefined,
+      ...c,
+    })
   })
 }
 
