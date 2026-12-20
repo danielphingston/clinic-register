@@ -4,6 +4,7 @@ import { isConfigured } from '../auth/google'
 import { createDriveClient, driveBases, isMockDrive } from './drive'
 import { getDeviceId, getDeviceName } from './device'
 import { NeedPassphraseError, SyncEngine, type SyncProgress, type SyncResult } from './engine'
+import { MigrationConflictError, type MigrationPlan, type ResolutionMap } from './migrations'
 import { onLocalChange, pendingCount, resetTracking } from './tracking'
 import { DriveError, type DriveClient, type LockInfo, type Manifest } from './types'
 
@@ -16,7 +17,7 @@ export const AUTO_SYNC_DELAY = 30_000
 export const LOCK_FRESH_MS = 10 * 60_000
 const APP_VERSION = '0.7.0'
 
-export type SyncPhase = 'disabled' | 'idle' | 'syncing' | 'offline' | 'needs-auth' | 'needs-passphrase' | 'error'
+export type SyncPhase = 'disabled' | 'idle' | 'syncing' | 'offline' | 'needs-auth' | 'needs-passphrase' | 'needs-migration' | 'error'
 
 export interface SyncStatus {
   phase: SyncPhase
@@ -29,6 +30,8 @@ export interface SyncStatus {
   // Another device that was active recently (advisory banner).
   lock: LockInfo | null
   progress?: SyncProgress
+  migrationPlan?: MigrationPlan
+  migrationSafetyBackup?: { fileName: string; json: string }
 }
 
 export class AuthRequiredError extends Error {
@@ -267,7 +270,7 @@ export class SyncService {
     this.set({ phase: 'syncing', error: undefined, errorDetail: undefined })
     try {
       const r = await engine.sync()
-      this.set({ phase: 'idle', lastSyncAt: r.lastSyncAt, encrypted: r.manifest.encrypted, progress: undefined })
+      this.set({ phase: 'idle', lastSyncAt: r.lastSyncAt, encrypted: r.manifest.encrypted, progress: undefined, migrationPlan: undefined, migrationSafetyBackup: undefined })
       this.refreshPending()
       return r
     } catch (e) {
@@ -279,7 +282,9 @@ export class SyncService {
   }
 
   private fail(e: unknown) {
-    if (e instanceof NeedPassphraseError) {
+    if (e instanceof MigrationConflictError) {
+      this.set({ phase: 'needs-migration', migrationPlan: e.plan, migrationSafetyBackup: e.safetyBackup, progress: undefined })
+    } else if (e instanceof NeedPassphraseError) {
       this.set({ phase: 'needs-passphrase', encrypted: true, progress: undefined })
     } else if (e instanceof AuthRequiredError) {
       this.set({ phase: 'needs-auth', progress: undefined })
@@ -296,6 +301,13 @@ export class SyncService {
     const engine = this.getEngine()
     if (!engine) return { exists: false, encrypted: false }
     return engine.remoteInfo()
+  }
+
+  async resolveMigration(resolutions: ResolutionMap): Promise<SyncResult | null> {
+    const engine = this.getEngine()
+    if (!engine) return null
+    engine.setMigrationResolutions(resolutions)
+    return this.syncNow()
   }
 
   async unlock(passphrase: string): Promise<boolean> {

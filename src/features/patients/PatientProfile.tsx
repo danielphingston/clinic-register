@@ -10,6 +10,7 @@ import { byRxOrder, visitsForPatient } from '../visits/visitRepo'
 import { PatientAppointments } from '../appointments/PatientAppointments'
 import { PatientDues } from '../billing/PatientDues'
 import { PatientAttachments } from '../attachments/PatientAttachments'
+import { PatientCase } from './PatientCase'
 import { PatientDiagnoses } from './PatientDiagnoses'
 import { PatientCertificates } from '../certificates/PatientCertificates'
 import { WhatsAppTemplateButton } from './WhatsAppTemplateButton'
@@ -87,6 +88,8 @@ export function PatientProfile() {
           </div>
         </div>
       </div>
+
+      <PatientCase patient={patient} />
 
       <div className="grid gap-4 lg:grid-cols-3">
         <section className="space-y-3 lg:col-span-2" aria-label="Visits">

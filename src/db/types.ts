@@ -9,6 +9,14 @@ export interface BaseRecord {
 
 export type Sex = 'M' | 'F' | 'O'
 
+// Shared case-level notes common across all visits of a patient (schema v2+).
+export interface PatientCaseProfile {
+  history?: string // shown as "Past history"
+  familyHistory?: string
+  mentals?: string
+  constitution?: string
+}
+
 export interface Patient extends BaseRecord {
   opNo: string
   name: string
@@ -20,6 +28,7 @@ export interface Patient extends BaseRecord {
   address?: string
   notes?: string
   diagnoses?: string[] // absent on records created before the field existed
+  caseProfile?: PatientCaseProfile // shared across all visits (migrated from Visit.caseNotes in schema v2)
   // The device that gave out the OP number automatically (its sync device id).
   // Not shown; kept so numbers can be traced to a PC if ever needed.
   opDeviceId?: string

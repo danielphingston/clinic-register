@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Link, useBlocker, useNavigate, useParams } from 'react-router-dom'
 import { Modal } from '../../app/Modal'
 import { db } from '../../db/db'
-import type { CaseNotes, ComplaintDetail, ComplaintStatusValue, GeneralsChecklist, Visit } from '../../db/types'
+import type { CaseNotes, ComplaintDetail, ComplaintStatusValue, GeneralsChecklist, PatientCaseProfile, Visit } from '../../db/types'
 import { ageSex } from '../../lib/age'
 import { addDays, formatDate, todayISO } from '../../lib/format'
 import { RemedyAutocomplete } from '../remedies/RemedyAutocomplete'
@@ -16,18 +16,21 @@ import { deleteVisit, itemsForVisit, knownComplaintTerms, previousVisit, saveVis
 import { completeAppointmentForVisit } from '../appointments/appointmentRepo'
 import { DispenseField } from '../stock/DispenseField'
 import { VisitAttachments } from '../attachments/VisitAttachments'
+import { cleanCaseProfile, updatePatientCase } from '../patients/patientRepo'
 
-// The free-text tabs; complaints and the generals checklist are structured fields beside them.
+// Tabs in the visit form. History, Mentals and Constitution belong to the
+// patient's shared case profile (common across all visits); Complaint and
+// Generals are per-visit.
 type NoteKey = 'complaint' | 'history' | 'mentals' | 'generals' | 'constitution'
-// `modalities` is the old free-text tab: no longer shown, but an old visit's text is kept on save.
-type TextNotes = Pick<CaseNotes, NoteKey | 'modalities' | 'familyHistory'>
+// Per-visit free-text notes (`modalities` is kept on old visits when saved).
+type VisitTextNotes = Pick<CaseNotes, 'generals' | 'modalities'>
 
-const TABS: { key: NoteKey; label: string }[] = [
+const TABS: { key: NoteKey; label: string; shared?: boolean }[] = [
   { key: 'complaint', label: 'Complaint' },
-  { key: 'history', label: 'History' },
-  { key: 'mentals', label: 'Mentals' },
+  { key: 'history', label: 'History', shared: true },
+  { key: 'mentals', label: 'Mentals', shared: true },
   { key: 'generals', label: 'Generals' },
-  { key: 'constitution', label: 'Constitution' },
+  { key: 'constitution', label: 'Constitution', shared: true },
 ]
 
 // Keyed by route params so switching records never carries over form state.
@@ -45,7 +48,9 @@ function VisitFormInner() {
 
   const [loaded, setLoaded] = useState<Visit | null | undefined>(visitId ? undefined : null)
   const [date, setDate] = useState(todayISO())
-  const [notes, setNotes] = useState<TextNotes>({})
+  const [notes, setNotes] = useState<VisitTextNotes>({})
+  const [caseProfile, setCaseProfile] = useState<PatientCaseProfile>({})
+  const caseInitRef = useRef(false)
   const [cards, setCards] = useState<ComplaintDetail[]>([{}])
   // A new visit starts with the generals at Normal; an edited one shows what was saved.
   const [checklist, setChecklist] = useState<GeneralsChecklist>(() => (visitId ? {} : defaultGenerals()))
@@ -76,8 +81,8 @@ function VisitFormInner() {
       const items = await itemsForVisit(v.id)
       if (cancelled) return
       setDate(v.date)
-      const { history, familyHistory, mentals, generals, modalities, constitution } = v.caseNotes ?? {}
-      setNotes({ history, familyHistory, mentals, generals, modalities, constitution })
+      const { generals, modalities } = v.caseNotes ?? {}
+      setNotes({ generals, modalities })
       const saved = detailsFromNotes(v.caseNotes)
       setCards(saved.length ? saved : [{}])
       setChecklist(v.caseNotes?.generalsChecklist ?? {})
@@ -94,6 +99,13 @@ function VisitFormInner() {
       cancelled = true
     }
   }, [visitId, patientId, navigate])
+
+  // Initialise the shared case fields once from the patient record.
+  useEffect(() => {
+    if (!patient || caseInitRef.current) return
+    caseInitRef.current = true
+    setCaseProfile(patient.caseProfile ?? {})
+  }, [patient])
 
   const prev = useLiveQuery(async () => {
     if (loaded === undefined) return undefined
@@ -121,17 +133,19 @@ function VisitFormInner() {
   }
   if (!caseNotes.generalsChecklist) delete caseNotes.generalsChecklist
   if (!caseNotes.complaintStatus?.length) delete caseNotes.complaintStatus
+  const cleanedCase = cleanCaseProfile(caseProfile)
   const snapshot = JSON.stringify({
     date,
     notes: caseNotes,
+    caseProfile: cleanedCase ?? null,
     advice: advice.trim(),
     followUp,
     rows: rows.map((r) => ({ ...r, key: undefined })),
   })
   const [baseline, setBaseline] = useState<string | null>(null)
   useEffect(() => {
-    if (loaded !== undefined && baseline === null) setBaseline(snapshot)
-  }, [loaded, baseline, snapshot])
+    if (loaded !== undefined && patient !== undefined && baseline === null) setBaseline(snapshot)
+  }, [loaded, patient, baseline, snapshot])
   const leaving = useRef(false)
   // Keyboard flow: "+ Add remedy" moves focus into the new row.
   const focusRemedy = useRef(0)
@@ -178,6 +192,9 @@ function VisitFormInner() {
         followUpDate: followUp,
         items,
       })
+      if (JSON.stringify(cleanedCase ?? null) !== JSON.stringify(cleanCaseProfile(patient?.caseProfile) ?? null)) {
+        await updatePatientCase(patientId, caseProfile)
+      }
       if (!loaded) await completeAppointmentForVisit(patientId, date)
       // Replace so Back from the printout returns to the profile, not a stale form.
       const next = { profile: `/patients/${patientId}`, print: `/print/rx/${id}`, bill: `/patients/${patientId}?bill=${id}` }[then]
@@ -243,11 +260,30 @@ function VisitFormInner() {
               }`}
             >
               {t.label}
-              {(t.key === 'complaint' ? lines.length > 0 : t.key === 'history' ? notes.history?.trim() || notes.familyHistory?.trim() : notes[t.key]?.trim()) && tab !== t.key && <span className="ml-1 text-brand-600">•</span>}
+              {t.shared && (
+                <span aria-hidden="true" className={`ml-1 rounded px-1 py-0.5 text-[10px] font-normal ${tab === t.key ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-500'}`}>
+                  Case
+                </span>
+              )}
+              {(t.key === 'complaint'
+                ? lines.length > 0
+                : t.key === 'history'
+                  ? caseProfile.history?.trim() || caseProfile.familyHistory?.trim()
+                  : t.key === 'mentals'
+                    ? caseProfile.mentals?.trim()
+                    : t.key === 'constitution'
+                      ? caseProfile.constitution?.trim()
+                      : notes.generals?.trim()) &&
+                tab !== t.key && <span className="ml-1 text-brand-600">•</span>}
             </button>
           ))}
         </div>
         <div role="tabpanel" id="case-panel" aria-labelledby={`tab-${tab}`}>
+          {TABS.find((t) => t.key === tab)?.shared && (
+            <p className="mb-3 rounded-md bg-brand-50 px-3 py-1.5 text-xs text-brand-800" data-testid="shared-case-banner">
+              Shared patient case note — edits here apply across all visits for {patient.name}.
+            </p>
+          )}
           {tab === 'complaint' ? (
             <ComplaintCards cards={cards} known={known} onChange={setCards} />
           ) : tab === 'history' ? (
@@ -261,22 +297,31 @@ function VisitFormInner() {
                     id={`notes-${k}`}
                     className="input"
                     rows={4}
-                    value={notes[k] ?? ''}
-                    onChange={(e) => setNotes((n) => ({ ...n, [k]: e.target.value }))}
+                    value={caseProfile[k] ?? ''}
+                    onChange={(e) => setCaseProfile((c) => ({ ...c, [k]: e.target.value }))}
                   />
                 </div>
               ))}
             </div>
+          ) : tab === 'mentals' || tab === 'constitution' ? (
+            <textarea
+              key={tab}
+              className="input"
+              rows={5}
+              aria-label={TABS.find((t) => t.key === tab)!.label}
+              value={caseProfile[tab] ?? ''}
+              onChange={(e) => setCaseProfile((c) => ({ ...c, [tab]: e.target.value }))}
+            />
           ) : (
             <>
-              {tab === 'generals' && <GeneralsChecklistFields value={checklist} onChange={setChecklist} />}
+              <GeneralsChecklistFields value={checklist} onChange={setChecklist} />
               <textarea
                 key={tab}
                 className="input"
                 rows={5}
-                aria-label={tab === 'generals' ? 'Other generals' : TABS.find((t) => t.key === tab)!.label}
-                value={notes[tab] ?? ''}
-                onChange={(e) => setNotes((n) => ({ ...n, [tab]: e.target.value }))}
+                aria-label="Other generals"
+                value={notes.generals ?? ''}
+                onChange={(e) => setNotes((n) => ({ ...n, generals: e.target.value }))}
               />
             </>
           )}

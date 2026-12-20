@@ -5,6 +5,9 @@ import { db } from '../../db/db'
 import { timeAgo, toISODate } from '../../lib/format'
 import { SYNC_KEY_KV } from '../../sync/engine'
 import { exportBackup, importBackup } from '../../sync/backup'
+import { listSafetyBackups } from '../../sync/localMigration'
+import { CURRENT_SCHEMA, MigrationConflictError, type MigrationPlan, type ResolutionMap } from '../../sync/migrations'
+import { MigrationModal } from './MigrationModal'
 import { getDeviceName, setDeviceName } from '../../sync/device'
 import { syncService, useSyncStatus } from '../../sync/service'
 import { ResetBackup } from './ResetBackup'
@@ -330,6 +333,12 @@ function Backup() {
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
+  const [pendingImport, setPendingImport] = useState<{
+    text: string
+    plan: MigrationPlan
+    safetyBackup?: { fileName: string; json: string }
+  } | null>(null)
+  const safetyBackups = useLiveQuery(async () => listSafetyBackups(), [])
 
   async function doExport() {
     setBusy(true)
@@ -339,9 +348,9 @@ function Backup() {
       // Local date and time (toISOString would stamp the UTC date before 05:30 IST).
       const now = new Date()
       const stamp = `${toISODate(now)}-${String(now.getHours()).padStart(2, '0')}-${String(now.getMinutes()).padStart(2, '0')}`
-      saveFile(`clinic-register-backup-${stamp}.json`, r.json)
+      saveFile(`clinic-register-backup-v${r.schema}-${stamp}.json`, r.json)
       setMessage(
-        `Backup saved: ${r.records} records${withFiles ? `, ${r.files} file${r.files === 1 ? '' : 's'}` : ''}.` +
+        `Backup saved (v${r.schema}): ${r.records} records${withFiles ? `, ${r.files} file${r.files === 1 ? '' : 's'}` : ''}.` +
           (r.missingFiles ? ` ${r.missingFiles} attachment file(s) aren't on this device yet and were left out.` : ''),
       )
     } catch (e) {
@@ -351,20 +360,31 @@ function Backup() {
     }
   }
 
+  async function finishImport(text: string, resolutions?: ResolutionMap) {
+    const r = await importBackup(text, undefined, { resolutions })
+    setPendingImport(null)
+    setMessage(
+      `Imported: ${r.written} record${r.written === 1 ? '' : 's'} added or updated` +
+        (r.files ? `, ${r.files} file${r.files === 1 ? '' : 's'}` : '') +
+        (r.renumbered.length ? `, ${r.renumbered.length} renumbered` : '') +
+        (r.migratedFrom ? ` (migrated v${r.migratedFrom} → v${CURRENT_SCHEMA}; safety copy saved)` : '') +
+        '. Existing newer records were kept.',
+    )
+  }
+
   async function doImport(file: File) {
     setBusy(true)
     setError('')
     setMessage('')
     try {
-      const r = await importBackup(await file.text())
-      setMessage(
-        `Imported: ${r.written} record${r.written === 1 ? '' : 's'} added or updated` +
-          (r.files ? `, ${r.files} file${r.files === 1 ? '' : 's'}` : '') +
-          (r.renumbered.length ? `, ${r.renumbered.length} renumbered` : '') +
-          '. Existing newer records were kept.',
-      )
+      const text = await file.text()
+      await finishImport(text)
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      if (e instanceof MigrationConflictError) {
+        setPendingImport({ text: await file.text(), plan: e.plan, safetyBackup: e.safetyBackup })
+      } else {
+        setError(e instanceof Error ? e.message : String(e))
+      }
     } finally {
       setBusy(false)
     }
@@ -409,6 +429,48 @@ function Backup() {
         <p role="alert" className="text-sm text-red-700">
           {error}
         </p>
+      )}
+      {safetyBackups && safetyBackups.length > 0 && (
+        <div className="mt-3 rounded-md border border-slate-200 bg-slate-50 p-3 text-xs" data-testid="safety-backups">
+          <p className="font-medium text-slate-700">Pre-migration safety backups</p>
+          <ul className="mt-1.5 space-y-1">
+            {safetyBackups.map((b) => (
+              <li key={b.id} className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-slate-600">
+                  v{b.fromSchema} → v{b.toSchema} ({b.source}, {b.recordCount} records)
+                </span>
+                <button
+                  type="button"
+                  className="text-brand-700 underline"
+                  onClick={() => saveFile(b.fileName, b.json)}
+                >
+                  Download
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {pendingImport && (
+        <MigrationModal
+          plan={pendingImport.plan}
+          sourceLabel="Imported backup file"
+          safetyBackup={pendingImport.safetyBackup}
+          busy={busy}
+          error={error}
+          onCancel={() => setPendingImport(null)}
+          onApply={async (resolutions) => {
+            setBusy(true)
+            setError('')
+            try {
+              await finishImport(pendingImport.text, resolutions)
+            } catch (e) {
+              setError(e instanceof Error ? e.message : String(e))
+            } finally {
+              setBusy(false)
+            }
+          }}
+        />
       )}
     </div>
   )

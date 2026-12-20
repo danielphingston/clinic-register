@@ -41,7 +41,7 @@ export interface ManifestTableEntry {
 }
 
 export interface Manifest {
-  schema: 1
+  schema: number
   appVersion: string
   encrypted: boolean
   // Bumped when every file is rewritten (encryption on/off, passphrase

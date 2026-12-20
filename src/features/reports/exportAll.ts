@@ -39,7 +39,22 @@ export async function allDataSheets(): Promise<{ name: string; rows: Row[] }[]> 
       name: 'Patients',
       rows: live(patients)
         .sort((a, b) => a.opNo.localeCompare(b.opNo))
-        .map((p) => ({ 'OP No': p.opNo, Name: p.name, DOB: p.dob, Age: p.age, 'Age as of': p.ageAsOf, Sex: p.sex, Phone: p.phone, Address: p.address, Notes: p.notes, Registered: toISODate(new Date(p.createdAt)) })),
+        .map((p) => ({
+          'OP No': p.opNo,
+          Name: p.name,
+          DOB: p.dob,
+          Age: p.age,
+          'Age as of': p.ageAsOf,
+          Sex: p.sex,
+          Phone: p.phone,
+          Address: p.address,
+          Notes: p.notes,
+          'Past history': p.caseProfile?.history,
+          'Family history': p.caseProfile?.familyHistory,
+          Mentals: p.caseProfile?.mentals,
+          Constitution: p.caseProfile?.constitution,
+          Registered: toISODate(new Date(p.createdAt)),
+        })),
     },
     {
       name: 'Visits',
