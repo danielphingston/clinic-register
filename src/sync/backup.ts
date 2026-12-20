@@ -4,18 +4,29 @@ import { getDeviceId } from './device'
 import { addNotices, applyRecords, bumpCounters, newTouched, recomputeDerived } from './apply'
 import { fromBase64, toBase64 } from './crypto'
 import { ALL_TABLES } from './engine'
+import { safetyFileName, saveSafetyBackup, type SafetyBackupRecord } from './localMigration'
+import {
+  CURRENT_SCHEMA,
+  MigrationConflictError,
+  planMigration,
+  runMigration,
+  type ResolutionMap,
+  type TableDataset,
+} from './migrations'
 import { SYNCED_KV_KEYS } from './tracking'
 import type { RenumberNotice, SyncTableName } from './types'
 
-// A JSON backup file: the same record sets that sync to Drive, optionally
-// with attachment files base64-encoded. Importing merges (never overwrites),
-// using the sync merge rules, so it is safe to import an older backup.
+// A versioned JSON backup file: the same record sets that sync to Drive,
+// optionally with attachment files base64-encoded. Importing older schema
+// versions takes a safety copy ("backup of the backup"), migrates the records
+// through the versioned migration chain (asking the user on conflicts), and
+// merges (never overwrites).
 
 export const BACKUP_FORMAT = 'clinic-register-backup'
 
 export interface BackupFile {
   format: typeof BACKUP_FORMAT
-  schema: 1
+  schema: number
   exportedAt: string
   tables: Partial<Record<SyncTableName, unknown[]>>
   blobs?: Record<string, { mime: string; data: string }>
@@ -25,6 +36,7 @@ export class BackupError extends Error {}
 
 export interface ExportResult {
   json: string
+  schema: number
   records: number
   files: number
   // Live attachments whose file isn't on this device (not downloaded yet).
@@ -39,7 +51,7 @@ export async function exportBackup(opts: { includeAttachments: boolean }, d: Cli
     tables[t] = rows
     records += rows.length
   }
-  const out: BackupFile = { format: BACKUP_FORMAT, schema: 1, exportedAt: new Date().toISOString(), tables }
+  const out: BackupFile = { format: BACKUP_FORMAT, schema: CURRENT_SCHEMA, exportedAt: new Date().toISOString(), tables }
   let files = 0
   let missingFiles = 0
   if (opts.includeAttachments) {
@@ -56,16 +68,22 @@ export async function exportBackup(opts: { includeAttachments: boolean }, d: Cli
       files++
     }
   }
-  return { json: JSON.stringify(out), records, files, missingFiles }
+  return { json: JSON.stringify(out), schema: CURRENT_SCHEMA, records, files, missingFiles }
+}
+
+export interface ImportOptions {
+  resolutions?: ResolutionMap
 }
 
 export interface ImportResult {
   written: number
   files: number
   renumbered: RenumberNotice[]
+  migratedFrom?: number
+  safetyBackup?: SafetyBackupRecord
 }
 
-export async function importBackup(text: string, d: ClinicDB = appDb): Promise<ImportResult> {
+export async function importBackup(text: string, d: ClinicDB = appDb, opts: ImportOptions = {}): Promise<ImportResult> {
   let parsed: BackupFile
   try {
     parsed = JSON.parse(text) as BackupFile
@@ -75,14 +93,41 @@ export async function importBackup(text: string, d: ClinicDB = appDb): Promise<I
   if (parsed?.format !== BACKUP_FORMAT || typeof parsed.tables !== 'object') {
     throw new BackupError('This is not a Clinic Register backup file.')
   }
-  if (parsed.schema > 1) throw new BackupError('This backup was made by a newer version of the app.')
+  const schema = typeof parsed.schema === 'number' ? parsed.schema : 1
+  if (schema > CURRENT_SCHEMA) throw new BackupError('This backup was made by a newer version of the app.')
+
+  const now = Date.now()
+  let tables: TableDataset = parsed.tables
+  let migratedFrom: number | undefined
+  let safetyBackup: SafetyBackupRecord | undefined
+
+  if (schema < CURRENT_SCHEMA) {
+    const plan = planMigration(schema, parsed.tables, CURRENT_SCHEMA)
+    const fileName = safetyFileName('imported-backup', schema, CURRENT_SCHEMA, new Date(now))
+    if (plan.conflicts.length > 0 && !opts.resolutions) {
+      throw new MigrationConflictError(plan, 'backup', { fileName, json: text })
+    }
+    const recordCount = Object.values(parsed.tables).reduce((n, rows) => n + (Array.isArray(rows) ? rows.length : 0), 0)
+    safetyBackup = {
+      id: `backup-v${schema}-v${CURRENT_SCHEMA}-${now}`,
+      createdAt: now,
+      fromSchema: schema,
+      toSchema: CURRENT_SCHEMA,
+      source: 'backup',
+      fileName,
+      recordCount,
+      json: text,
+    }
+    await saveSafetyBackup(safetyBackup, d)
+    tables = runMigration(schema, parsed.tables, opts.resolutions ?? {}, now, CURRENT_SCHEMA).tables
+    migratedFrom = schema
+  }
 
   const touched = newTouched()
   const notices: RenumberNotice[] = []
-  const now = Date.now()
   let written = 0
   for (const t of ALL_TABLES) {
-    const rows = parsed.tables[t]
+    const rows = tables[t]
     if (!Array.isArray(rows) || !rows.length) continue
     // Untagged: imported records are local changes and get pushed to Drive.
     const r = await applyRecords(d, t, rows, { tag: false, now, touched, notices, deviceId: getDeviceId() })
@@ -107,5 +152,5 @@ export async function importBackup(text: string, d: ClinicDB = appDb): Promise<I
     await d.blobs.put({ hash, blob, synced: 0 })
     files++
   }
-  return { written, files, renumbered: notices }
+  return { written, files, renumbered: notices, migratedFrom, safetyBackup }
 }

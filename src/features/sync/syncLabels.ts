@@ -28,6 +28,8 @@ export function chipLabel(s: SyncStatus, now: number): string {
       return 'Sign in to sync'
     case 'needs-passphrase':
       return 'Sync paused · passphrase needed'
+    case 'needs-migration':
+      return 'Sync paused · review migration conflicts'
     case 'error':
       return `Sync error: ${s.error ?? 'unknown'}`
     case 'idle':

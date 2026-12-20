@@ -12,10 +12,12 @@ import { addNotices, applyRecords, bumpCounters, newTouched, recomputeDerived } 
 import { decrypt, deriveKey, encrypt, isEncrypted, KDF_ITERATIONS, makeKeyCheck, newKdfParams, verifyKeyCheck } from './crypto'
 import { markPushed, SYNC_APPLY, SYNCED_KV_KEYS, trackingSnapshot, isDirty } from './tracking'
 import { DriveError, type DriveClient, type DriveFile, type LockInfo, type Manifest, type RenumberNotice, type SyncTableName } from './types'
+import { CURRENT_SCHEMA, MigrationConflictError, planMigration, runMigration, type ResolutionMap, type TableDataset } from './migrations'
 
 export const MANIFEST = 'manifest.json'
 export const LOCK = 'lock.json'
-export const SCHEMA = 1
+export const SCHEMA = CURRENT_SCHEMA
+export const PRE_MIGRATION_PREFIX = 'backup-pre-v'
 export const ALL_TABLES: SyncTableName[] = [...SYNCED_TABLES, 'kv']
 const STATE_KEY = 'sync:state'
 export const SYNC_KEY_KV = 'sync:key'
@@ -114,6 +116,7 @@ export class SyncEngine {
   private blobWaiters = new Map<string, ((ok: boolean) => void)[]>()
   private blobRuns = new Set<Promise<unknown>>()
   private disposed = false
+  private migrationResolutions: ResolutionMap | null = null
 
   constructor(o: EngineOptions) {
     this.db = o.db
@@ -128,6 +131,10 @@ export class SyncEngine {
 
   get lastManifest(): Manifest | null {
     return this.manifest
+  }
+
+  setMigrationResolutions(resolutions: ResolutionMap | null) {
+    this.migrationResolutions = resolutions
   }
 
   // Single flight: calls made while a sync is waiting to start share it; a
@@ -366,12 +373,13 @@ export class SyncEngine {
       }
     }
 
+    const remoteNeedsMigration = !!manifest && manifest.schema < SCHEMA
     const sources = new Map<SyncTableName, string[]>()
     const pushNeeded = new Set<SyncTableName>()
     for (const t of ALL_TABLES) {
       const ids: string[] = []
       const e = manifest?.tables[t]
-      if (e && (genChanged || state.seen[t] !== e.fileId)) ids.push(e.fileId)
+      if (e && (remoteNeedsMigration || genChanged || state.seen[t] !== e.fileId)) ids.push(e.fileId)
       for (const x of extraManifests) {
         const xe = x.tables[t]
         if (xe) {
@@ -387,6 +395,8 @@ export class SyncEngine {
     const pulled: SyncTableName[] = []
     let done = 0
     this.progress('tables', 0, sources.size)
+
+    const downloaded = new Map<SyncTableName, unknown[]>()
     for (const [t, ids] of sources) {
       const records: unknown[] = []
       for (const id of ids) {
@@ -407,6 +417,43 @@ export class SyncEngine {
           throw e
         }
       }
+      downloaded.set(t, records)
+    }
+
+    if (remoteNeedsMigration && manifest) {
+      const rawTables: TableDataset = {}
+      for (const [t, rows] of downloaded) rawTables[t] = rows
+      const plan = planMigration(manifest.schema, rawTables, SCHEMA)
+      const backupPayload = JSON.stringify({
+        format: 'clinic-register-backup',
+        schema: manifest.schema,
+        exportedAt: new Date(now).toISOString(),
+        safetyBackupFor: { fromSchema: manifest.schema, toSchema: SCHEMA, source: 'drive' },
+        manifest,
+        tables: rawTables,
+      })
+      const backupFileName = `${PRE_MIGRATION_PREFIX}${SCHEMA}-from-v${manifest.schema}-${now}.json`
+      if (plan.conflicts.length > 0 && !this.migrationResolutions) {
+        throw new MigrationConflictError(plan, 'drive', { fileName: backupFileName, json: backupPayload })
+      }
+      // Take an immutable backup of the pre-migration Drive backup before upgrading schema.
+      const backupBytes = enc.encode(backupPayload)
+      await drive.create(
+        backupFileName,
+        key ? await encrypt(key, backupBytes) : backupBytes,
+        key ? 'application/octet-stream' : 'application/json',
+      )
+      const migrated = runMigration(manifest.schema, rawTables, this.migrationResolutions ?? {}, now, SCHEMA).tables
+      this.migrationResolutions = null
+      for (const [t, rows] of Object.entries(migrated) as [SyncTableName, unknown[]][]) {
+        downloaded.set(t, rows)
+      }
+      // Push migrated patients/visits (and upgrade manifest schema to v2).
+      if (plan.stats.patientsUpdated > 0) pushNeeded.add('patients')
+      if (plan.stats.visitsCleaned > 0) pushNeeded.add('visits')
+    }
+
+    for (const [t, records] of downloaded) {
       const r = await applyRecords(db, t, records, { tag: true, now, touched, notices, deviceId: this.deviceId })
       if (r.localNewer) pushNeeded.add(t)
       pulled.push(t)
@@ -441,7 +488,7 @@ export class SyncEngine {
         created.push(f.id)
         entries[t] = { rev: (manifest?.tables[t]?.rev ?? 0) + 1, updatedAt: now, fileId: f.id }
       }
-      if (!manifest || toPush.length || extraManifests.length) {
+      if (!manifest || remoteNeedsMigration || toPush.length || extraManifests.length) {
         newManifest = {
           schema: SCHEMA,
           appVersion: this.appVersion,
@@ -806,6 +853,28 @@ export class SyncEngine {
 
       // Every table is now missing from the manifest, so all local data is pushed.
       return (await this.syncWithRetry()).manifest
+    })
+  }
+
+  // ---- managing old pre-migration safety backups on Drive ----
+
+  listPreMigrationBackups(): Promise<DriveFile[]> {
+    return this.exclusive(async () => {
+      const files = await this.drive.list()
+      return files
+        .filter((f) => f.name.startsWith(PRE_MIGRATION_PREFIX))
+        .sort((a, b) => (b.modifiedTime ?? b.createdTime ?? '').localeCompare(a.modifiedTime ?? a.createdTime ?? ''))
+    })
+  }
+
+  deletePreMigrationBackup(fileId: string): Promise<void> {
+    return this.exclusive(async () => {
+      const meta = await this.drive.getMeta(fileId)
+      if (!meta.name.startsWith(PRE_MIGRATION_PREFIX)) {
+        throw new Error(`Refusing to delete non-pre-migration Drive file: ${meta.name}`)
+      }
+      await this.drive.remove(fileId)
+      this.listing = null
     })
   }
 

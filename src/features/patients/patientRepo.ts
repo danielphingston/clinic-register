@@ -1,12 +1,12 @@
 import { db } from '../../db/db'
 import { insert, nextOpNo, softDelete, update } from '../../db/repo'
-import type { OpNoChange, Patient } from '../../db/types'
+import type { OpNoChange, Patient, PatientCaseProfile } from '../../db/types'
 import { getDeviceId } from '../../sync/device'
 import { todayISO } from '../../lib/format'
 
 // opNo is optional: left blank, a new patient gets the next number in sequence
 // and an edited one keeps the number it has.
-export type PatientInput = Omit<Patient, 'id' | 'createdAt' | 'updatedAt' | 'deleted' | 'opNo' | 'opDeviceId' | 'opNoHistory'> & {
+export type PatientInput = Omit<Patient, 'id' | 'createdAt' | 'updatedAt' | 'deleted' | 'opNo' | 'opDeviceId' | 'opNoHistory' | 'caseProfile'> & {
   opNo?: string
 }
 
@@ -109,6 +109,21 @@ export async function updatePatient(id: string, input: PatientInput): Promise<vo
       ...c,
     })
   })
+}
+
+export function cleanCaseProfile(input: PatientCaseProfile | undefined): PatientCaseProfile | undefined {
+  if (!input) return undefined
+  const out: PatientCaseProfile = {}
+  for (const k of ['history', 'familyHistory', 'mentals', 'constitution'] as const) {
+    const v = input[k]?.trim()
+    if (v) out[k] = v
+  }
+  return Object.keys(out).length ? out : undefined
+}
+
+// Updates the patient's shared case profile (History, Mentals, Constitution).
+export async function updatePatientCase(id: string, caseProfile: PatientCaseProfile): Promise<void> {
+  await update<Patient>(db.patients, id, { caseProfile: cleanCaseProfile(caseProfile) })
 }
 
 // Replaces the patient's diagnoses; an empty list removes the field.

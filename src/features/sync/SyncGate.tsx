@@ -4,8 +4,10 @@ import { getKV, setKV } from '../../db/repo'
 import { seedRemedies } from '../remedies/remedyRepo'
 import { AuthRequiredError, hasLocalData, OWNER_KEY, syncService, useSyncStatus } from '../../sync/service'
 import { PassphraseForm } from './PassphraseForm'
+import { MigrationModal } from './MigrationModal'
+import { applyLocalMigration, checkLocalMigration, type LocalMigrationCheck } from '../../sync/localMigration'
 
-type Stage = 'checking' | 'mismatch' | 'restore' | 'ready'
+type Stage = 'checking' | 'mismatch' | 'restore' | 'migrate' | 'ready'
 
 // Runs before the app proper after sign-in:
 // 1. Local data that belongs to another Google account is never mixed in.
@@ -15,6 +17,9 @@ export function SyncGate({ children }: { children: ReactNode }) {
   const { profile, getToken } = useAuth()
   const sub = profile!.sub
   const [stage, setStage] = useState<Stage>('checking')
+  const [localMig, setLocalMig] = useState<LocalMigrationCheck | null>(null)
+  const [migBusy, setMigBusy] = useState(false)
+  const [migError, setMigError] = useState('')
 
   useEffect(() => {
     let cancelled = false
@@ -26,6 +31,16 @@ export function SyncGate({ children }: { children: ReactNode }) {
       if (owner && owner !== sub && hasData) return setStage('mismatch')
       if (owner !== sub) await setKV(OWNER_KEY, sub)
       if (!hasData && syncService.enabled && navigator.onLine) return setStage('restore')
+      const mig = await checkLocalMigration()
+      if (cancelled) return
+      if (mig.needed && mig.plan) {
+        if (mig.plan.conflicts.length === 0) {
+          await applyLocalMigration(mig)
+        } else {
+          setLocalMig(mig)
+          return setStage('migrate')
+        }
+      }
       setStage('ready')
     })().catch((e) => {
       console.error('Sync check failed', e)
@@ -46,6 +61,30 @@ export function SyncGate({ children }: { children: ReactNode }) {
   if (stage === 'checking') return <FullPage><p className="text-sm text-slate-500">Loading…</p></FullPage>
   if (stage === 'mismatch') return <AccountMismatch onErased={() => setStage(syncService.enabled ? 'restore' : 'ready')} />
   if (stage === 'restore') return <RestoreScreen onDone={() => setStage('ready')} />
+  if (stage === 'migrate' && localMig?.plan) {
+    return (
+      <MigrationModal
+        plan={localMig.plan}
+        sourceLabel="Local device database"
+        safetyBackup={localMig.safetyBackup ? { fileName: localMig.safetyBackup.fileName, json: localMig.safetyBackup.json } : undefined}
+        busy={migBusy}
+        error={migError}
+        onApply={async (resolutions) => {
+          setMigBusy(true)
+          setMigError('')
+          try {
+            await applyLocalMigration(localMig, resolutions)
+            setLocalMig(null)
+            setStage('ready')
+          } catch (e) {
+            setMigError(e instanceof Error ? e.message : String(e))
+          } finally {
+            setMigBusy(false)
+          }
+        }}
+      />
+    )
+  }
   return <>{children}</>
 }
 
